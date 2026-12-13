@@ -1,0 +1,14 @@
+# Local planning files (never published)
+PLAN.md
+GAPCHECK-*.md
+BENCHMARK.md
+_local/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Benchmark data never lives here
+bench-data/
+*.payload.json
