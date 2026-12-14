@@ -148,6 +148,11 @@ background processes. No telemetry.
   rule among three, with a measured saving estimate for restarting after the cutoff.
 - **token-lens**: detailed per-call token analytics and suggestions. Reduce Token Usage records less
   (metadata only) and ties every number to a rule you can switch on or off.
+- **token-usage**: read-only totals from `state.db` (per model, per session, cost). Reduce Token Usage
+  records its own events from hooks and turns them into per-rule savings you can act on.
+- **agentread**: blocks printing secret files and, optionally, raw grep/find/cat over big folders.
+  big_read targets whole-file reads of big files (`read_file` and the `cat` family), starts in observe
+  mode, and clamps by default instead of blocking.
 - **costguard**: a dollar budget brake. Reduce Token Usage never blocks work for spend; it removes
   bulk from the context.
 - **data-lens**: replaces large CSV/JSON reads with structural maps. big_read works on any text file,
