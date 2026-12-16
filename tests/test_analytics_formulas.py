@@ -1,4 +1,4 @@
-"""Analytics formulas against hand-computed fixtures (PLAN.md section 3; arithmetic in the comments).
+"""Analytics formulas against hand-computed fixtures (arithmetic in the comments).
 
 Default rates: f_r = 0.1, f_w = 1.25, tau = 0.25 tokens/char, followup_rate p = 0.38.
 """

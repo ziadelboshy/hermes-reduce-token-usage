@@ -1,7 +1,7 @@
 ---
 name: guide
 description: "Read the token usage report and advise on rules."
-version: 0.1.0
+version: 0.2.0
 author: Ziad Osama El-Boshy (ziadelboshy)
 license: MIT
 platforms: [linux, macos, windows]
@@ -68,7 +68,12 @@ input token = 1, cache reads and writes weighted by the configured rates.
 Keys are dotted, for example `{"rules.big_read.mode": "enforce"}` or
 `{"rules.big_read.enforce_action": "block"}`. Modes are the words off, observe or enforce.
 
+Settings are per profile unless the user opts a profile into the shared settings with
+`{"scope": "shared"}` (on its own, never with other keys). When the preview returns `applies_to`, the
+change reaches every profile listed there: tell the user which profiles before asking to apply. A
+scope switch also lists every value that changes for this profile.
+
 ## Privacy
 
 The event log holds metadata only: sizes, counts, ids, rule names and file paths, never output
-text, file contents or commands. Spill files are force-redacted. The plugin makes no network calls.
+text, file contents or full commands (only the first word of a flagged command). Spill files are force-redacted. The plugin makes no network calls.

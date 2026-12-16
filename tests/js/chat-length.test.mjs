@@ -67,7 +67,7 @@ test('subagent mode change goes preview -> diff -> apply as one dotted key', asy
   const call = async (method, params) => {
     calls.push([method, params])
     return method.endsWith('preview')
-      ? { ok: true, diff: ['rules.chat_length.subagent_mode: "observe" -> "off"'], errors: [] }
+      ? { ok: true, diff: ['rules.chat_length.subagent_mode: "observe" -> "off"'], errors: [], digest: 'dg' }
       : { ok: true, written: true }
   }
   const only = { 'rules.chat_length.subagent_mode': 'off' }
@@ -76,7 +76,7 @@ test('subagent mode change goes preview -> diff -> apply as one dotted key', asy
     { key: 'rules.chat_length.subagent_mode', label: 'Chat length: Subagent notes', from: 'observe', to: 'off' })
   await t.applyPending(pending, call)
   assert.deepEqual(calls.map(c => c[0]), ['plugin.reduce-token-usage.settings.preview', 'plugin.reduce-token-usage.settings.apply'])
-  assert.deepEqual(calls[1][1], { changes: only })
+  assert.deepEqual(calls[1][1], { changes: only, expect: 'dg' })
 })
 
 test('a bad subagent mode is refused before any RPC', () => {

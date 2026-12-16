@@ -5,7 +5,8 @@ any error (``pre_tool_call`` fails CLOSED in Hermes, so a bug here must not bloc
 kwargs are type-checked and ignored silently (no log line, no event row).
 
 Only public Hermes names are imported, lazily: ``hermes_constants``, ``plugins.plugin_storage``,
-``hermes_cli.plugin_session:in_delegated_child``, ``utils:atomic_json_write`` (in settings.py).
+``hermes_cli.plugin_session:in_delegated_child``, ``hermes_cli.config:load_config_readonly`` (terminal
+backend), ``utils:atomic_json_write`` (in settings.py).
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 SETTINGS_TOOL = "token_usage_settings"
 APPROVAL_RULE_KEY = "reduce-token-usage-settings"
+SHARED_RULE_KEY_PREFIX = "reduce-token-usage-shared:"  # + digest: scope switches and writes reaching others
 HOOK_NAMES = ("pre_tool_call", "transform_tool_result", "transform_terminal_output", "pre_llm_call",
               "post_api_request", "post_compaction")
 PENDING_TTL_S = 600.0
@@ -41,6 +43,7 @@ SPILL_MAX_AGE_S = 24 * 3600.0               # own spill files older than this ar
 SPILL_MAX_BYTES = 200 * 1024 * 1024         # and the spill dir is kept under this (oldest first)
 APPROVAL_MAX_CHARS = 300   # the classic CLI approval panel shows ~9 description rows; keep every change visible
 APPROVAL_MAX_ITEMS = 4
+APPLIES_MAX_CHARS = 100    # profile names in a shared-settings prompt, before "+N more"
 _FIRST_KEYS = ("mode", "subagent_mode", "enforce_action")  # shown first in the approval prompt
 _CD_RE = re.compile(r"(?:^|[\s;&|(])(?:cd|pushd|popd)(?:$|[\s;&|)])")
 
@@ -76,15 +79,65 @@ def _opt_int(v: Any) -> Optional[int]:
 
 
 def _is_network_path(p: str) -> bool:
-    """UNC / network paths (``\\\\server\\share``, ``//server/share``): a stat or read there can block past the
-    30 s ``pre_tool_call`` timeout (which fails closed), so they are never touched."""
+    """UNC / network paths (``\\\\server\\share``, ``//server/share``) and, on Windows, mapped network drives
+    (``Z:`` = ``DRIVE_REMOTE``): a stat or read there can block past the 30 s ``pre_tool_call`` timeout (which
+    fails closed), so they are never touched."""
     s = p.strip()
-    return s.startswith("\\\\") or s.startswith("//") or s.startswith("\\/") or s.startswith("/\\")
+    if s.startswith("\\\\") or s.startswith("//") or s.startswith("\\/") or s.startswith("/\\"):
+        return True
+    return _is_remote_drive(s)
+
+
+_DRIVE_CACHE: dict[str, tuple[float, bool]] = {}
+_DRIVE_TTL_S = 60.0
+
+
+def _is_remote_drive(p: str) -> bool:
+    """True for a path on a Windows mapped network drive. ``GetDriveTypeW`` reads the local drive table (no
+    network round trip); answers are kept for a minute per letter."""
+    if os.name != "nt" or len(p) < 2 or p[1] != ":" or not p[0].isalpha():
+        return False
+    letter = p[0].upper()
+    now = time.monotonic()
+    hit = _DRIVE_CACHE.get(letter)
+    if hit and now - hit[0] < _DRIVE_TTL_S:
+        return hit[1]
+    try:
+        import ctypes
+        remote = ctypes.windll.kernel32.GetDriveTypeW(f"{letter}:\\") == 4  # DRIVE_REMOTE
+    except Exception:
+        remote = False
+    _DRIVE_CACHE[letter] = (now, remote)
+    return remote
+
+
+def _files_on_this_host() -> bool:
+    """True when file tools and the terminal run on this machine (terminal backend ``local``, the default). On
+    docker/ssh/modal/... backends a path names a file in that environment, and a stat here would measure (or
+    clamp) a different file, so big_read stays out. Read from this profile's config (public
+    ``hermes_cli.config.load_config_readonly``, cached by Hermes); any error = not on this host (do nothing)."""
+    try:
+        from hermes_cli.config import load_config_readonly
+    except ImportError:
+        return True  # not inside Hermes (unit tests): nothing to tell
+    try:
+        term = load_config_readonly().get("terminal")
+        backend = term.get("backend") if isinstance(term, dict) else None
+    except Exception:
+        return False
+    return backend in (None, "", "local")
 
 
 def _j(v: Any) -> str:
     """ASCII-only JSON, so lookalike quotes or invisible characters in a value are shown escaped."""
     return json.dumps(v, ensure_ascii=True)
+
+
+def _plain(name: Any) -> str:
+    """A profile name for the prompt with every non-printable or non-ASCII character escaped (``\\u202e``),
+    like values, so a bidi override in a name can never reorder the text the user approves."""
+    s = str(name)
+    return "".join(c if " " <= c <= "~" else c.encode("unicode_escape").decode("ascii") for c in s)
 
 
 def _change_text(path: str, old: Any, new: Any) -> str:
@@ -104,16 +157,39 @@ def _cut(s: str, n: int) -> str:
     return s if len(s) <= n else s[: n - 3] + "..."
 
 
-def approval_text(items: list[tuple[str, Any, Any]]) -> str:
-    """The prompt text: the change count first, mode-like keys first, every value in full (ASCII-escaped).
-    Never truncated: :func:`approval_directive` blocks anything too long to show."""
-    ordered = sorted(items, key=lambda it: 0 if it[0].rsplit(".", 1)[-1] in _FIRST_KEYS else 1)
+def approval_text(items: list[tuple[str, Any, Any]], applies_to: Optional[list[str]] = None) -> str:
+    """The prompt text: the change count first, then (shared settings only) the profiles it applies to, then
+    every change in full (mode-like keys first, ASCII-escaped). Never truncated: :func:`approval_directive`
+    blocks anything too long to show."""
+    ordered = sorted(items, key=lambda it: 0 if it[0] == "scope" or it[0].rsplit(".", 1)[-1] in _FIRST_KEYS else 1)
     n = len(ordered)
     body = "; ".join(_change_text(*it) for it in ordered)
-    return f"Reduce Token Usage wants {n} settings change{'s' if n != 1 else ''}: {body}"
+    return f"Reduce Token Usage wants {n} settings change{'s' if n != 1 else ''}{applies_text(applies_to)}: {body}"
 
 
-def approval_directive(items: list[tuple[str, Any, Any]], errors: list[str]) -> Optional[dict[str, Any]]:
+def applies_text(applies_to: Optional[list[str]]) -> str:
+    """`` (shared settings, applies to 3 profiles: a, b, c)``; empty for this profile's own settings. Names are
+    listed until APPLIES_MAX_CHARS, then ``+N more`` (the count is always shown)."""
+    if applies_to is None:
+        return ""
+    if list(applies_to) == [settings.UNKNOWN_SHARERS]:
+        return f" (shared settings, applies to {settings.UNKNOWN_SHARERS})"
+    names = [_plain(n) for n in applies_to]
+    shown: list[str] = []
+    for i, name in enumerate(names):
+        rest = len(names) - i - 1
+        tail = f", +{rest} more" if rest else ""
+        if shown and len(", ".join(shown + [name])) + len(tail) > APPLIES_MAX_CHARS:
+            break
+        shown.append(name)
+    more = len(names) - len(shown)
+    listed = ", ".join(shown) + (f", +{more} more" if more else "")
+    count = f"{len(names)} profile{'s' if len(names) != 1 else ''}"
+    return f" (shared settings, applies to {count}: {listed})"
+
+
+def approval_directive(items: list[tuple[str, Any, Any]], errors: list[str],
+                       applies_to: Optional[list[str]] = None) -> Optional[dict[str, Any]]:
     """approve (with the full description), block (errors: the tool would write nothing; or too long to show
     in one prompt), or None (nothing would change: no prompt needed)."""
     if errors:
@@ -122,8 +198,18 @@ def approval_directive(items: list[tuple[str, Any, Any]], errors: list[str]) -> 
         return {"action": "block", "message": _cut(msg, 1500)}
     if not items:
         return None
-    msg = approval_text(items)
-    if len(items) > APPROVAL_MAX_ITEMS or len(msg) > APPROVAL_MAX_CHARS:
+    if applies_to is not None and list(applies_to) == [settings.UNKNOWN_SHARERS]:
+        return {"action": "block", "message": (
+            "Reduce Token Usage: this writes the shared settings, but the profiles sharing them cannot be listed, "
+            "so nothing was asked or written. Ask the user to make the change on the plugin's settings page.")}
+    msg = approval_text(items, applies_to)
+    limit = APPROVAL_MAX_CHARS + len(applies_text(applies_to))
+    if len(items) > APPROVAL_MAX_ITEMS or len(msg) > limit:
+        if items[0][0] == "scope":
+            return {"action": "block", "message": (
+                f"Reduce Token Usage: switching scope here also changes {len(items) - 1} effective values, too many "
+                f"to show in full in one approval prompt, so nothing was asked or written. Ask the user to switch "
+                f"on the plugin's settings page, which lists every value that changes.")}
         return {"action": "block", "message": (
             f"Reduce Token Usage: this settings change ({len(items)} keys, {len(msg)} chars) is too long to show "
             f"in full in one approval prompt, so nothing was asked or written. Split it into smaller calls (at "
@@ -132,8 +218,18 @@ def approval_directive(items: list[tuple[str, Any, Any]], errors: list[str]) -> 
     return approve_directive(msg)
 
 
-def approve_directive(message: str) -> dict[str, Any]:
-    return {"action": "approve", "message": message, "rule_key": APPROVAL_RULE_KEY}
+def approve_directive(message: str, rule_key: str = APPROVAL_RULE_KEY) -> dict[str, Any]:
+    return {"action": "approve", "message": message, "rule_key": rule_key or APPROVAL_RULE_KEY}
+
+
+def rule_key_for(items: list[tuple[str, Any, Any]], applies_to: Optional[list[str]], digest: str) -> str:
+    """The Hermes approval ``rule_key`` (the grain of "session"/"always"). Plain changes to this profile's
+    own file share :data:`APPROVAL_RULE_KEY`; a scope switch or any write that reaches other profiles gets a
+    key of its own (the approved digest), so an earlier "always" never covers it without a prompt. Never
+    empty: Hermes would fall back to the tool name (hermes_cli/plugins.py ``request_tool_approval``)."""
+    if applies_to is not None or any(it[0] == "scope" for it in items):
+        return f"{SHARED_RULE_KEY_PREFIX}{digest[:16]}"
+    return APPROVAL_RULE_KEY
 
 
 class Plugin:
@@ -141,8 +237,10 @@ class Plugin:
 
     def __init__(self, ctx: Any = None, *, settings_path: Any = None, events_dir: Any = None,
                  spill_dir: Any = None, profile: Optional[str] = None,
-                 in_child: Optional[Callable[[], bool]] = None, clock: Callable[[], float] = time.monotonic) -> None:
+                 in_child: Optional[Callable[[], bool]] = None, clock: Callable[[], float] = time.monotonic,
+                 on_host: Optional[Callable[[], bool]] = None) -> None:
         self.ctx = ctx
+        self._on_host = on_host
         self.store = settings.Store(settings_path)
         self._events_dir = events_dir
         self._spill_dir = spill_dir
@@ -185,8 +283,8 @@ class Plugin:
         if self._profile is not None:
             return self._profile
         try:
-            from hermes_constants import get_default_hermes_root, get_hermes_home
-            home, root = Path(get_hermes_home()), Path(get_default_hermes_root())
+            from hermes_constants import get_hermes_home
+            home, root = Path(get_hermes_home()), settings._root()  # root resolved with home= (per-home memo)
             return "default" if os.path.normcase(str(home)) == os.path.normcase(str(root)) else home.name
         except Exception:
             return "default"
@@ -328,7 +426,8 @@ class Plugin:
         if tcid:
             with self._lock:
                 self._sessions.put(tcid, sid)
-        self._check_followup(tool_name, args, sid, tcid)
+        if tcid:  # a call inside an execute_code script (no tool_call_id) never enters the chat: no follow-up
+            self._check_followup(tool_name, args, sid, tcid)
         result = self._big_read(tool_name, args, sid, tcid)
         if tool_name == "terminal":
             cmd = args.get("command")
@@ -355,11 +454,15 @@ class Plugin:
                 current = self.store.load_for_write()  # fresh, like the tool's read at write time
             except OSError:
                 current = self._cfg()  # stale at worst: the tool's diff then differs and it writes nothing
-            _, items, errors = settings.change_items(current, changes)
-            directive = approval_directive(items, errors)
+            new, items, errors = self.store.plan(current, changes)
+            applies_to = self.store.applies_to(new) if items and not errors else None
+            directive = approval_directive(items, errors, applies_to)
             if directive and directive["action"] == "approve":
-                # the digest of the DIFF shown; the tool writes only if its own diff at write time is identical
-                self.store.approvals.record(sid, settings.items_digest(items))
+                # the digest of the DIFF (and profile list and target file) shown; the tool writes only if its
+                # own at write time is identical
+                digest = self.store.digest(items, applies_to)
+                self.store.approvals.record(sid, digest)
+                directive["rule_key"] = rule_key_for(items, applies_to, digest)
             return directive
         except Exception:
             return approve_directive("Reduce Token Usage wants to change its settings (see the tool call).")
@@ -378,6 +481,12 @@ class Plugin:
             return None
         if not raw or _is_network_path(raw):
             return None
+        if not tcid:
+            # no tool_call_id = a call made by an execute_code script (tools/code_execution_rpc.py passes only
+            # session/turn ids): its result goes to the script, not the model, so nothing is changed or counted
+            return None
+        if not (self._on_host or _files_on_this_host)():
+            return None  # docker/ssh/modal backend: the path names a file there, not on this machine
         if tool_name == "terminal" and not _str(args.get("workdir")) and not self._is_absolute(raw):
             with self._lock:
                 if sid in self._cd_sessions:
@@ -399,11 +508,8 @@ class Plugin:
         action = cfg["enforce_action"]
         if action == "clamp" and lines is not None and lines <= clamp:
             return None
-        if mode == "enforce" and action == "clamp" and not tcid:
-            return None  # the note and the applied check need the final result, matched by tool_call_id
-        if tcid:
-            with self._lock:
-                self._read_hits.put(tcid, True)
+        with self._lock:
+            self._read_hits.put(tcid, True)
         msg = rules.block_message(path, lines, size, cfg)
         row = {"session_id": sid, "tool_call_id": tcid, "rule": "big_read", "mode": mode,
                "orig_chars": size, "orig_lines": lines, "path": path,
@@ -492,10 +598,12 @@ class Plugin:
         if mode == "off":
             return None
         tcid = _str(tool_call_id)
+        if not tcid:
+            return None  # an execute_code script's call (see _big_read): its output never reaches the model
         with self._lock:
-            if tcid and tcid in self._read_hits:
+            if tcid in self._read_hits:
                 return None  # dedupe: already counted by big_read
-            sid = self._sessions.get(tcid, "") if tcid else ""
+            sid = self._sessions.get(tcid, "")
         spill = self._spill_path(tcid)
         if spill.exists():
             spill = spill.with_name(f"{spill.stem}-{uuid.uuid4().hex[:8]}.txt")
@@ -518,12 +626,9 @@ class Plugin:
         if not isinstance(redacted, str) or not self._write_spill(spill, redacted):
             return None  # never summarise without a redacted full copy on disk
         row["action"] = "summarized"
-        if tcid:
-            with self._lock:
-                self._pending_out.put(tcid, {"t": self._clock(), "row": row, "spill": str(spill)})
-            self._watch_add(str(spill), "big_output", tcid, sid)
-        else:
-            self.log("rule_event", **row, applied=False)
+        with self._lock:
+            self._pending_out.put(tcid, {"t": self._clock(), "row": row, "spill": str(spill)})
+        self._watch_add(str(spill), "big_output", tcid, sid)
         return s.text
 
     # ------------------------------------------------------------ transform_tool_result
@@ -534,10 +639,14 @@ class Plugin:
             return None
         sid, tcid = _str(session_id), _str(tool_call_id)
         self._flush_stale()
+        if not tcid:
+            # an execute_code script's call (tools/code_execution_rpc.py: session id, no tool_call_id): the
+            # result goes to the script, so no note rides on it and it is not counted as context
+            return None
         new = result
         with self._lock:
-            pend_out = self._pending_out.pop(tcid, None) if tcid else None
-            pend_read = self._pending_read.pop(tcid, None) if tcid else None
+            pend_out = self._pending_out.pop(tcid, None)
+            pend_read = self._pending_read.pop(tcid, None)
         if pend_out:
             new = self._finish_big_output(pend_out, new, sid)
         if pend_read:
@@ -548,7 +657,7 @@ class Plugin:
         if new.startswith("{"):
             try:
                 obj = json.loads(new)
-            except ValueError:
+            except (ValueError, RecursionError):
                 obj = None
         body = None
         if isinstance(obj, dict):
@@ -570,7 +679,7 @@ class Plugin:
         """Hermes spilled the full output itself (capture window overflow): cite its file, drop ours."""
         try:
             obj = json.loads(result)
-        except ValueError:
+        except (ValueError, RecursionError):
             return result
         if not isinstance(obj, dict):
             return result

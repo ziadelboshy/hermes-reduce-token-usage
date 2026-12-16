@@ -44,6 +44,28 @@ def test_ansi_strip_and_crlf():
     assert rules.clean_output("a\x1b]8;;http://x\x1b\\link") == "alink"
 
 
+def test_hot_path_regexes_are_linear_on_hostile_input():
+    """Raw terminal output reaches clean_output in observe mode: ~420 KB of unterminated escape sequences
+    must stay fast (the old OSC pattern took ~14 s at 100 KB, quadratic)."""
+    hostile = [
+        "\x1b]a" * 140_000,                 # unterminated OSC starts
+        "\x1b]" + "a" * 400_000,             # one unterminated OSC
+        "\x1b[" * 200_000,                   # unterminated CSI starts
+        "\x1b[" + ";" * 400_000,             # one CSI without a final byte
+        "\x1b[1;" + " " * 400_000,           # CSI intermediates without a final byte
+    ]
+    for text in hostile:
+        t0 = time.perf_counter()
+        rules.clean_output(text)
+        rules.DEFAULT_MATCH_RE.search(text)
+        assert time.perf_counter() - t0 < 1.0, repr(text[:8])
+    cmd = "cd " * 100_000 + "x; " + "A=" * 100_000
+    t0 = time.perf_counter()
+    rules.cmd_family(cmd)
+    rules.focus_regex("# focus: " + "a|" * 100_000)
+    assert time.perf_counter() - t0 < 1.0
+
+
 def test_not_triggered_at_or_below_min_chars():
     s = rules.summarize("x" * 50, "ls", CFG, "/p")
     assert not s.triggered and s.text == "" and s.orig_chars == 50

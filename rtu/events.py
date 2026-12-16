@@ -1,4 +1,4 @@
-"""Event log v2 (CONTRACT.md section 4): per-profile, append-only JSONL, metadata only.
+"""Event log v2: per-profile, append-only JSONL, metadata only.
 
 ``<profile home>/plugin-data/reduce-token-usage/events/events.jsonl``, rotated to ``events.1.jsonl`` ...
 at ``max_file_bytes``, keeping ``keep_files`` rotated files. Each row is one write of one line (< 4 KB):
@@ -278,7 +278,7 @@ def read_events(directory: Optional[Path] = None, *, types: Optional[set[str]] =
                         continue
                     try:
                         row = json.loads(line)
-                    except ValueError:
+                    except (ValueError, RecursionError):  # hostile nesting = a bad line, never a broken report
                         continue
                     if not isinstance(row, dict) or row.get("v") != VERSION:
                         continue

@@ -22,7 +22,8 @@ def test_missing_file_gives_defaults(tmp_path):
 
 def test_defaults_match_contract_keys():
     d = settings.DEFAULTS
-    assert set(d) == {"version", "rules", "rates", "events"}
+    assert set(d) == {"version", "scope", "rules", "rates", "events"}
+    assert d["scope"] == "profile"  # per profile by default; sharing is an explicit opt-in
     assert set(d["rules"]["big_output"]) == {"mode", "min_chars", "max_line_chars", "head_lines", "tail_lines",
                                              "match_lines"}
     assert set(d["rules"]["big_read"]) == {"mode", "min_lines", "enforce_action", "clamp_lines",

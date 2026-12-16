@@ -2,7 +2,7 @@ manifest_version: 2
 name: reduce-token-usage
 label: Reduce Token Usage
 kind: standalone
-version: 0.1.0
+version: 0.2.0
 author: Ziad Osama El-Boshy (ziadelboshy)
 license: MIT
 homepage: https://github.com/ziadelboshy/hermes-reduce-token-usage
@@ -12,10 +12,11 @@ description: >
   Measures where your tokens go and what each saving rule would save, then lets you switch on
   only the rules that help: summarise big terminal output (full copy kept in a redacted scratch
   file), clamp or block whole-file reads of big files, and add one-time wrap-up notes to very long
-  chats (subagents get warnings only). Every rule starts in observe mode (logs only, changes nothing). A report tool and a bundled
-  guide skill show each rule's measured net saving; a settings tool changes
-  modes after your approval. The event log holds metadata only (sizes, counts, ids, file paths),
-  never output text, file contents or commands. No network calls.
+  chats (subagents get warnings only). Every rule starts in observe mode (logs only, changes
+  nothing). A report tool and a bundled guide skill show each rule's measured net saving; a settings
+  tool changes modes after your approval. Settings are per profile (sharing is an opt-in). The event
+  log holds metadata only (sizes, counts, ids, file paths), never output text, file contents or full
+  commands. No network calls.
 provides_tools:
   - token_usage_report
   - token_usage_settings

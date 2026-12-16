@@ -11,7 +11,8 @@
  * Data: the plugin's own Python RPC methods over the gateway socket (host.request
  * 'plugin.reduce-token-usage.<name>', served by rtu/rpc.py). Every settings change goes
  * settings.preview (diff shown) -> settings.apply. Numbers are token-equivalents (estimates from
- * metadata, not bills). The event log and report are per profile; settings are app-wide.
+ * metadata, not bills). The event log and report are per profile; settings are per profile too unless a
+ * profile opts into the shared settings (Scope tile; every save then names the profiles it reaches).
  *
  * Styling: one scoped stylesheet (<style id="rtu-styles">, every class prefixed rtu-), injected in
  * register() and removed on dispose. Theme tokens only (var(--ui-*)), so both shells, light and dark mode
@@ -44,7 +45,10 @@ const RULE_HELP = {
 const MODE_HELP = 'Off: nothing. Observe: log what the rule would do, change nothing. Enforce: act and log.'
 const UNITS = 'Token-equivalents: one uncached input token = 1; cache reads and writes weighted by the rates. Estimates from metadata, not exact bills.'
 
-// ── active profile (query-cache scope; host.request goes to the active profile) ──
+// ── active profile ───────────────────────────────────────────────────────────────
+// host.state.profile = the profile the page is used for (Hermes >= 1.0.3: the focused chat's owner). host.request
+// goes to the window socket's home, so every RPC names that profile (`profile` param): the gateway routes a
+// host-scoped call to it, and our backend refuses a call that reached another profile.
 const NO_PROFILE = { get: () => '', listen: () => () => {} }
 function profileAtom() {
   const a = host.state?.profile
@@ -186,13 +190,13 @@ function heroTotals(rules) {
   }
 }
 
-/** "N legacy rows from cost-guard (M in this window), not counted in savings" or ''. */
+/** "N legacy rows imported from an older log (M in this window), not counted in savings" or ''. */
 function legacyLine(report, summary) {
   const inWin = num(report?.legacy?.rows)
   const total = Number(summary?.legacy_rows)
   const all = Number.isFinite(total) && total >= inWin ? total : inWin
   if (!all) return ''
-  let s = `${plural(all, 'legacy row')} from cost-guard (${fmtCount(inWin)} in this window), not counted in savings`
+  let s = `${plural(all, 'legacy row')} imported from an older log (${fmtCount(inWin)} in this window), not counted in savings`
   const removed = num(report?.legacy?.est_tokens_removed)
   if (Math.round(removed) > 0) s += ` · about ${fmtTok(removed)} tokens removed (legacy estimate)`
   return s
@@ -396,23 +400,56 @@ function buildChanges(settings, draft) {
   return { changes, errors }
 }
 
-/** Dotted-key changes that put every setting back to its default (version and unknown keys left alone). */
+/** Dotted-key changes that put every setting back to its default (version, scope and unknown keys left alone:
+ *  scope is not a value to reset, and it must change on its own). */
 function resetChanges(settings, defaults) {
   const changes = {}
   for (const [key, value] of Object.entries(flatten(defaults))) {
-    if (key === 'version') continue
+    if (key === 'version' || key === 'scope') continue
     if (!same(getPath(settings, key), value)) changes[key] = value
   }
   return changes
 }
 
+// ── scope (per profile by default; sharing is an opt-in per profile) ─────────────
+
+const SCOPES = ['profile', 'shared']
+const SCOPE_LABELS = { profile: 'This profile', shared: 'Shared' }
+const SCOPE_ICONS = { profile: 'account', shared: 'organization' }
+const scopeChange = scope => ({ scope })
+/** The scope a change set switches to (a scope change is always on its own), or null. */
+const scopeOf = changes => (changes && SCOPES.includes(changes.scope) ? changes.scope : null)
+
+const UNKNOWN_SHARERS = 'every profile set to shared'  // rtu/settings.py UNKNOWN_SHARERS
+
+/** "1 profile: a" / "3 profiles: a, b, c"; the backend's "cannot list" marker as is; '' when empty/unknown. */
+function profileList(names) {
+  if (!Array.isArray(names) || !names.length) return ''
+  if (names.length === 1 && names[0] === UNKNOWN_SHARERS) return UNKNOWN_SHARERS
+  return `${plural(names.length, 'profile')}: ${names.join(', ')}`
+}
+
+/** The scope tile's description, from settings.get (scope, applies_to, shared_by; shared_by is null when this
+ *  profile does not share: other profiles' files are only read after the opt-in). */
+function scopeText(data) {
+  if (data?.scope === 'shared') {
+    const who = profileList(data.applies_to)
+    return `This profile uses the shared settings. Saving here changes them for ${who || UNKNOWN_SHARERS}. Switch back to use this profile's own settings again.`
+  }
+  const who = profileList(data?.shared_by)
+  return `These settings apply to this profile only.${who ? ` Shared settings are used by ${who}.` : ''} Choose Shared to use one set of rules across every profile that opts in (the review lists them).`
+}
+
 const modeChange = (rule, mode) => ({ [`rules.${rule}.mode`]: mode })
 const rpcMethod = name => `plugin.${ID}.${name}`
-const previewPayload = changes => ({ changes })
-const applyPayload = changes => ({ changes })
+/** params + `profile` (the profile the page shows), left out when the host gives none. */
+const withProfile = (params, profile) => (profile ? { ...params, profile } : params)
+const previewPayload = (changes, profile = '') => withProfile({ changes }, profile)
+const applyPayload = (changes, expect, profile = '') => withProfile({ changes, expect }, profile)
 
 /** Readable label of a dotted settings key. */
 function labelFor(key) {
+  if (key === 'scope') return 'Scope'
   const f = FIELD_BY_KEY[key]
   const rule = String(key).split('.')[1]
   return f ? (key.startsWith('rules.') ? `${RULE_NAMES[rule] || rule}: ${f.label}` : `Rates: ${f.label}`) : key
@@ -421,10 +458,30 @@ function labelFor(key) {
 /** "rules.big_read.mode: \"observe\" -> \"enforce\"" -> parts for display. */
 const unquote = s => (/^"[^"]*"$/.test(s) ? s.slice(1, -1) : s)
 
+/** Every non-printable or non-ASCII character as \uXXXX (like the approval prompt's _plain), so a bidi
+ * override in a value can never reorder the review text. */
+const escapeText = s => String(s).replace(/[^\x20-\x7e]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))
+
+/** Fallback only (reviewRows prefers structured items). indexOf-based, so it is linear on any input. */
 function parseDiffLine(line) {
-  const m = /^([^:]+):\s(.*)\s->\s(.*)$/.exec(String(line))
-  if (!m) return { key: '', label: String(line), from: '', to: '' }
-  return { key: m[1], label: labelFor(m[1]), from: unquote(m[2]), to: unquote(m[3]) }
+  const s = String(line)
+  const colon = s.indexOf(': ')
+  const arrow = s.lastIndexOf(' -> ')
+  if (colon <= 0 || arrow < colon + 1) return { key: '', label: escapeText(s), from: '', to: '' }
+  const key = s.slice(0, colon)
+  return { key, label: labelFor(key), from: escapeText(unquote(s.slice(colon + 2, arrow))), to: escapeText(unquote(s.slice(arrow + 4))) }
+}
+
+/** A review value: strings as they are, anything else as JSON (lists show every item); always escaped. */
+const diffValue = v => escapeText(typeof v === 'string' ? v : JSON.stringify(v ?? null))
+
+/** Review rows: the preview's structured items (a value may contain " -> "); diff lines only as a fallback. */
+function reviewRows(pending) {
+  const items = Array.isArray(pending?.items) ? pending.items : null
+  if (items && items.length === (pending.diff || []).length) {
+    return items.map(it => ({ key: String(it.key), label: labelFor(String(it.key)), from: diffValue(it.from), to: diffValue(it.to) }))
+  }
+  return (pending?.diff || []).map(parseDiffLine)
 }
 
 const showValue = v => (v === null || v === undefined || v === '' ? 'off' : Array.isArray(v) ? plural(v.length, 'glob') : String(v))
@@ -442,15 +499,23 @@ class RpcError extends Error {
   constructor(message, errors = []) { super(message); this.errors = errors }
 }
 
-/** host.request to our own Python half; ok:false becomes a thrown RpcError. */
-async function rpc(name, params = {}) {
-  const res = await host.request(rpcMethod(name), params)
+/** host.request to our own Python half, for the profile the page shows; ok:false becomes a thrown RpcError. */
+async function rpc(name, params = {}, profile = currentProfile()) {
+  const res = await host.request(rpcMethod(name), withProfile(params, profile))
   if (!res || typeof res !== 'object') throw new RpcError('No answer from the Reduce Token Usage backend')
   if (res.ok === false) {
     const errors = Array.isArray(res.errors) ? res.errors : []
     throw new RpcError(res.error || errors.join('; ') || 'Request failed', errors)
   }
+  checkServed(res, profile)
   return res
+}
+
+/** The backend answers with the profile that served the call; a different one is never shown or written. */
+function checkServed(res, profile) {
+  if (profile && typeof res?.profile === 'string' && res.profile && res.profile !== profile) {
+    throw new RpcError(`This page is for profile ${profile}, but profile ${res.profile} answered. Nothing was changed; reload the page.`)
+  }
 }
 
 const UNREACHABLE = 'Reduce Token Usage backend not reachable. Enable it with: hermes plugins enable reduce-token-usage, then restart Hermes.'
@@ -460,25 +525,37 @@ function errorText(e) {
   const msg = String(e?.message || e || '')
   if (!msg) return 'Something went wrong'
   if (/-32601|method not found|unknown method|no such method|gateway unavailable/i.test(msg)) return UNREACHABLE
+  if (/profile_mismatch|profile_not_served|profile_starting/i.test(msg)) return `This window cannot reach that profile's backend (${msg}). Nothing was read or changed; open the page from a window of that profile, or focus one of its chats.`
   return msg
 }
 
-/** Preview one change set: never writes. Returns what the review panel shows. */
-async function previewChanges(changes, call = host.request) {
-  if (!changes || !Object.keys(changes).length) return { changes: {}, diff: [], errors: [], empty: true }
-  const res = await call(rpcMethod('settings.preview'), previewPayload(changes))
+/** Preview one change set for `profile`: never writes. Returns what the review panel shows. */
+async function previewChanges(changes, call = host.request, profile = currentProfile()) {
+  if (!changes || !Object.keys(changes).length) return { changes: {}, diff: [], errors: [], empty: true, profile }
+  const res = await call(rpcMethod('settings.preview'), previewPayload(changes, profile))
   if (!res || typeof res !== 'object') throw new RpcError('No answer from the Reduce Token Usage backend')
   const errors = Array.isArray(res.errors) ? res.errors : []
   if (res.ok === false && !errors.length) throw new RpcError(res.error || 'Preview failed')
+  checkServed(res, profile)
   const diff = Array.isArray(res.diff) ? res.diff : []
-  return { changes, diff, errors, empty: !errors.length && !diff.length }
+  const items = Array.isArray(res.items) ? res.items : null
+  const appliesTo = Array.isArray(res.applies_to) ? res.applies_to : null
+  const digest = typeof res.digest === 'string' ? res.digest : ''
+  return { changes, diff, items, errors, empty: !errors.length && !diff.length, appliesTo, digest, profile }
 }
 
-/** Apply exactly the previewed change set; refuses a preview with errors or nothing to change. */
+/** Apply exactly the previewed change set to the profile it was reviewed for (the backend checks it against the
+ *  preview's digest, which names the change set, the profiles it reaches and the target file, so anything that
+ *  moved since the review is refused); refuses a preview with errors or nothing to change, or one made for
+ *  another profile than the page shows now. */
 async function applyPending(pending, call = host.request) {
   if (!pending || pending.empty || (pending.errors || []).length) throw new RpcError('Nothing to apply: preview first')
-  const res = await call(rpcMethod('settings.apply'), applyPayload(pending.changes))
+  if (pending.profile !== undefined && pending.profile !== currentProfile()) {
+    throw new RpcError('The profile changed since this review: nothing was saved. Review the change again.')
+  }
+  const res = await call(rpcMethod('settings.apply'), applyPayload(pending.changes, pending.digest, pending.profile || ''))
   if (!res || res.ok === false) throw new RpcError(res?.error || 'Could not apply', res?.errors || [])
+  checkServed(res, pending.profile || '')
   return res
 }
 
@@ -642,6 +719,7 @@ const CSS = `
 .rtu-review{display:grid;gap:8px;margin-top:14px;padding:14px 16px;border-radius:14px;background:var(--ui-bg-elevated);
   border:1px solid color-mix(in srgb,var(--ui-accent) 40%,var(--ui-stroke-secondary));box-shadow:var(--rtu-glow)}
 .rtu-review-title{font-size:13px;font-weight:600}
+.rtu-review-scope{font-size:12.5px;color:var(--rtu-warn)}
 .rtu-review-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;align-items:baseline;font-size:12px}
 .rtu-review-row>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .rtu-diff{font-family:var(--font-mono,monospace)}
@@ -778,11 +856,13 @@ function Gauge({ frac, neg }) {
 /** Inline review of a previewed change: diff lines, errors, Apply / Cancel. */
 function ReviewPanel({ pending, busy, onApply, onCancel }) {
   if (!pending) return null
-  const rows = pending.diff.map(parseDiffLine)
+  const rows = reviewRows(pending)
   return jsxs('div', {
     className: 'rtu-review', role: 'region', 'aria-label': 'Review changes',
     children: [
       jsx('div', { className: 'rtu-review-title', children: pending.errors.length ? 'These changes cannot be saved' : pending.empty ? 'Nothing changes' : 'Review changes' }),
+      pending.appliesTo && !pending.errors.length && !pending.empty
+        ? jsx('div', { className: 'rtu-review-scope', children: `Shared settings: applies to ${profileList(pending.appliesTo)}` }) : null,
       ...pending.errors.map((e, i) => jsx('div', { className: 'rtu-error', children: e }, `e${i}`)),
       ...rows.map((r, i) => jsxs('div', {
         className: 'rtu-review-row',
@@ -801,29 +881,53 @@ function ReviewPanel({ pending, busy, onApply, onCancel }) {
   })
 }
 
-/** preview -> review -> apply, shared by both pages. */
+/** preview -> review -> apply, shared by both pages. Every start/cancel (also a profile switch or an edit) begins a
+ *  new generation; an answer from an older one is dropped, so a review or result never lands on another profile's
+ *  page or over a newer edit. */
 function useChangeFlow(onDone) {
   const [pending, setPending] = useState(null)
+  // the change set being previewed or reviewed, from the click on (pending arrives only after the RPC);
+  // the UI shows it as chosen until it is applied (then the refetched settings show it) or cancelled
+  const [requested, setRequested] = useState(null)
   const [busy, setBusy] = useState(false)
+  const gen = useRef(0)
   async function start(changes) {
+    const g = ++gen.current
     setBusy(true)
-    try { setPending(await previewChanges(changes)) }
-    catch (e) { host.notify({ kind: 'error', message: `Could not preview: ${errorText(e)}` }) }
-    finally { setBusy(false) }
+    setRequested(changes)
+    setPending(null)
+    try {
+      const p = await previewChanges(changes)
+      if (g !== gen.current) return
+      if (p.empty) {  // nothing would change (e.g. reset while already on defaults): no review to show
+        setRequested(null)
+        host.notify({ kind: 'info', message: 'Nothing to change: these are already the saved settings' })
+      } else setPending(p)
+    } catch (e) {
+      if (g !== gen.current) return
+      setRequested(null)
+      host.notify({ kind: 'error', message: `Could not preview: ${errorText(e)}` })
+    } finally { if (g === gen.current) setBusy(false) }
   }
   async function apply() {
+    const g = ++gen.current
+    const reviewed = pending
     setBusy(true)
     try {
-      const res = await applyPending(pending)
+      const res = await applyPending(reviewed)
+      await invalidateAll()  // settings refetched before the choice is dropped: no flicker back
+      const where = reviewed?.profile ? ` for profile ${reviewed.profile}` : ''
+      host.notify({ kind: 'success', message: res.written ? `Reduce Token Usage settings saved${where}` : 'Nothing changed' })
+      if (g !== gen.current) return  // switched or edited meanwhile: the page shows the refetched settings
       setPending(null)
-      await invalidateAll()
+      setRequested(null)
       onDone?.(res)
-      host.notify({ kind: 'success', message: res.written ? 'Reduce Token Usage settings saved' : 'Nothing changed' })
     } catch (e) {
       host.notify({ kind: 'error', message: `Could not save: ${errorText(e)}` })
-    } finally { setBusy(false) }
+    } finally { if (g === gen.current) setBusy(false) }
   }
-  return { pending, busy, start, apply, cancel: () => setPending(null) }
+  const cancel = () => { gen.current++; setPending(null); setRequested(null); setBusy(false) }
+  return { pending, requested, busy, start, apply, cancel }
 }
 
 function useReport(days) {
@@ -901,6 +1005,7 @@ function scrollPadBottom(el) {
 
 function SaveBar({ settings, defaults, changes, errors, flow, onDiscard }) {
   const n = Object.keys(changes).length
+  const switching = scopeOf(flow.requested)
   const ref = useRef(null)
   const show = n > 0 || !!flow.pending || errors.length > 0
   useEffect(() => { if (show && ref.current) ref.current.style.bottom = `${16 - scrollPadBottom(ref.current)}px` }, [show])
@@ -912,8 +1017,9 @@ function SaveBar({ settings, defaults, changes, errors, flow, onDiscard }) {
     jsxs('div', { className: 'rtu-savebar-row', children: [
       n ? jsx('span', { className: 'rtu-savebar-dot' }) : null,
       jsxs('div', { className: 'rtu-savebar-text', children: [
-        jsx('b', { children: n ? plural(n, 'unsaved change') : 'No unsaved changes' }),
-        n ? jsx('span', { children: changeSummary(settings, changes) }) : null,
+        jsx('b', { children: n ? plural(n, 'unsaved change') : switching ? `Switch to ${SCOPE_LABELS[switching]}` : 'No unsaved changes' }),
+        n ? jsx('span', { children: changeSummary(settings, changes) })
+          : switching ? jsx('span', { children: 'Apply to switch, Cancel to stay as you are.' }) : null,
       ] }),
       jsx(Button, { variant: 'ghost', size: 'sm', disabled: flow.busy, onClick: () => flow.start(resetChanges(settings, defaults)), children: 'Reset to defaults…' }),
       jsx(Button, { variant: 'outline', size: 'sm', disabled: !n || flow.busy, onClick: onDiscard, children: 'Discard' }),
@@ -924,18 +1030,33 @@ function SaveBar({ settings, defaults, changes, errors, flow, onDiscard }) {
 
 function SettingsPage() {
   const [draft, setDraft] = useState(null)
-  const settingsQ = useQuery({ queryKey: SETTINGS_KEY, queryFn: () => rpc('settings.get'), staleTime: 0, refetchOnWindowFocus: false })
+  const profile = useProfile()
+  const settingsQ = useQuery({ queryKey: [...SETTINGS_KEY, profile], queryFn: () => rpc('settings.get'), staleTime: 0, refetchOnWindowFocus: false })
   const reportQ = useReport(DEFAULT_DAYS)
   const data = settingsQ.data
   const flow = useChangeFlow(res => { if (res?.settings) setDraft(draftFrom(res.settings)) })
 
   useEffect(() => { if (data?.settings && !draft) setDraft(draftFrom(data.settings)) }, [data, draft])
+  // another profile: its own settings, so the form starts again from them
+  const shownProfile = useRef(profile)
+  useEffect(() => {
+    if (shownProfile.current === profile) return
+    shownProfile.current = profile
+    setDraft(null)
+    flow.cancel()
+  }, [profile])
 
   if (settingsQ.error && !data) return jsx(ErrorState, { title: 'Could not load settings', description: errorText(settingsQ.error) })
   if (!data || !draft) return jsx('div', { className: 'rtu-root rtu-empty', children: 'Loading…' })
 
   const { changes, errors } = buildChanges(data.settings, draft)
-  const set = (key, v) => setDraft(d => ({ ...d, [key]: v }))
+  // any edit closes an open review and drops a preview still in flight: it showed a different change set (and
+  // applying a scope switch would reload the form and drop the edit); the Scope tile is disabled while there
+  // are edits. An apply already sent still lands; its result then never resets the form over this edit.
+  const set = (key, v) => {
+    if (flow.requested || flow.busy) flow.cancel()
+    setDraft(d => ({ ...d, [key]: v }))
+  }
   const byRule = Object.fromEntries(ruleRows(reportQ.data).map(r => [r.rule, r]))
   const fieldGrid = (fields, extra) => jsx('div', { className: cn('rtu-sliders', extra), children:
     fields.map(f => jsx(SettingField, { field: f, value: draft[f.key], dirty: f.key in changes, onChange: v => set(f.key, v) }, f.key)) })
@@ -954,15 +1075,26 @@ function SettingsPage() {
   }
 
   const problems = Array.isArray(data.problems) ? data.problems : []
+  const savedScope = data.scope === 'shared' ? 'shared' : 'profile'
+  const scopeChoice = scopeOf(flow.requested)  // a scope switch under review shows as chosen until applied/cancelled
+  const scope = scopeChoice || savedScope
+  const unsaved = Object.keys(changes).length > 0
   return jsxs('div', {
     className: 'rtu-root rtu-settings',
     children: [
-      jsx('p', { className: 'rtu-intro', children: `Each rule has its own mode; every rule starts in observe. ${MODE_HELP} Settings apply to every profile. ${UNITS}` }),
+      data.profile ? jsx('p', { className: 'rtu-caption', children: `Profile: ${data.profile}` }) : null,
+      jsx('p', { className: 'rtu-intro', children: `Each rule has its own mode; every rule starts in observe. ${MODE_HELP} ${UNITS}` }),
       problems.length ? jsxs('div', { className: 'rtu-alert', role: 'alert', children: [
         jsx('div', { className: 'rtu-alert-title', children: 'Some saved values were invalid and are using defaults' }),
         ...problems.map((p, i) => jsx('div', { className: 'rtu-code', children: p }, i)),
       ] }) : null,
       jsxs('div', { className: 'rtu-tiles', children: [
+        jsx(Tile, { title: 'Scope', desc: scopeText(data),
+          impact: unsaved ? jsx('div', { className: 'rtu-hint', children: 'Save or discard your changes before switching.' }) : null,
+          action: jsx(ModeButtons, { value: scope, disabled: flow.busy || unsaved,
+            // back to the saved scope = undo the pending switch, nothing to review
+            onChange: v => (v === savedScope ? flow.cancel() : flow.start(scopeChange(v))),
+            label: 'Settings scope', options: SCOPES, labels: SCOPE_LABELS, icons: SCOPE_ICONS }) }, 'scope'),
         ruleTile('big_output'),
         ruleTile('big_read'),
         ruleTile('chat_length'),
@@ -1211,7 +1343,8 @@ export const _test = {
   heroTotals, legacyLine, countFrame, chartModel, dayLabels, dayTip, tipAlign, flatten, draftFrom, parseField, buildChanges,
   sliderValue, sliderPct, fromSlider, beyondSlider, resetChanges, sectionFields, modeChange, rpcMethod, previewPayload,
   applyPayload, labelFor, parseDiffLine, unquote, dataDaysNote, changeSummary, rpc, errorText, previewChanges, applyPending, pageState, topUncovered,
-  ruleRows, currentProfile, CSS, STYLE_ID, injectStyles,
+  ruleRows, currentProfile, CSS, STYLE_ID, injectStyles, SCOPES, scopeChange, scopeOf, profileList, scopeText,
+  reviewRows, diffValue, withProfile, checkServed,
 }
 
 export default {

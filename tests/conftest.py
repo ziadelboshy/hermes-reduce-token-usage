@@ -89,7 +89,7 @@ class Env:
             data["rules"][rule].update(values)
         self.settings_path.parent.mkdir(parents=True, exist_ok=True)
         self.settings_path.write_text(json.dumps(data), encoding="utf-8")
-        self.plugin.store._key = object()  # same-second rewrites: force a reload in tests
+        self.plugin.store.invalidate()  # same-second rewrites: force a reload in tests
         return data
 
     def rows(self, row_type=None):

@@ -38,9 +38,10 @@ REPORT_SCHEMA: dict[str, Any] = {
 
 SETTINGS_SCHEMA: dict[str, Any] = {
     "name": SETTINGS_TOOL,
-    "description": ("Show or change Reduce Token Usage settings. apply=false previews the diff and writes "
-                    "nothing; apply=true writes (the user must agree first). Keys are dotted, e.g. "
-                    "rules.big_read.mode = off, observe or enforce."),
+    "description": ("Show or change Reduce Token Usage settings. apply=false previews, apply=true writes (the "
+                    "user must agree first). Dotted keys, e.g. rules.big_read.mode = off, observe or enforce; "
+                    "scope = profile (default) or shared (settings shared by every profile set to shared), "
+                    "changed on its own."),
     "parameters": {
         "type": "object",
         "properties": {
@@ -69,37 +70,67 @@ def load_report(store: settings.Store, events_dir: Path, days: int, now: Optiona
     return analytics.build_report(rows, store.get(), days=days, now=now)
 
 
-def preview_settings(store: settings.Store, changes: Any) -> dict:
+def preview_settings(store: settings.Store, changes: Any, structured: bool = False) -> dict:
     current = store.get()
     if changes is None or changes == {}:
-        return {"ok": True, "settings": current, "diff": [], "errors": []}
-    new, diff, errors = settings.apply_changes(current, changes)
-    return {"ok": not errors, "settings": current, "new_settings": new, "diff": diff, "errors": errors}
+        return {"ok": True, "settings": current, "diff": [], "errors": [], "applies_to": store.applies_to(current)}
+    try:
+        new, items, errors = store.plan(current, changes)
+    except OSError as exc:
+        return {"ok": False, "error": f"the settings file could not be read ({exc}); try again",
+                "settings": current, "diff": [], "errors": []}
+    diff = [settings.diff_line(*it) for it in items]
+    applies_to = store.applies_to(new) if items and not errors else None
+    out = {"ok": not errors, "settings": current, "new_settings": new, "diff": diff, "errors": errors,
+           "applies_to": applies_to}
+    if structured:  # Desktop: a value may itself contain " -> ", so the page never parses diff lines
+        out["items"] = [{"key": p, "from": o, "to": n} for p, o, n in items]
+    if items and not errors:
+        # what the review shows; the Desktop apply sends it back and writes only if it still matches
+        out["digest"] = store.digest(items, applies_to)
+    return out
 
 
 def apply_settings(store: settings.Store, changes: Any,
-                   check: Optional[Callable[[list], Optional[dict]]] = None) -> dict:
+                   check: Optional[Callable[[list, Optional[list]], Optional[dict]]] = None) -> dict:
     """Read-modify-write under ``store.write_lock`` from a FRESH read (``load_for_write``: a read error
-    refuses instead of writing over the file from a cached/default value). ``check(items)`` may veto the
-    write by returning an error dict (the agent tool uses it to require the approved diff)."""
+    refuses instead of writing over the file from a cached/default value). ``check(items, applies_to)`` may
+    veto the write by returning an error dict (the agent tool uses it to require the approved diff and, for
+    the shared file, the approved profile list)."""
     with store.write_lock:
         try:
+            base = store.files_token()  # another process writing after this is caught by save()
             current = store.load_for_write()
+            new, items, errors = store.plan(current, changes)
         except OSError as exc:
             return {"ok": False, "error": f"nothing written: the settings file could not be read ({exc}); try again",
                     "errors": [], "diff": []}
-        new, items, errors = settings.change_items(current, changes)
         diff = [settings.diff_line(*it) for it in items]
         if errors:
             return {"ok": False, "error": "nothing written: " + "; ".join(errors), "errors": errors, "diff": diff}
         if not diff:
             return {"ok": True, "written": False, "diff": [], "settings": current}
+        applies_to = store.applies_to(new)
         if check is not None:
-            veto = check(items)
+            veto = check(items, applies_to)
             if veto is not None:
                 return {**veto, "diff": diff}
-        written = store.save(new)
-        return {"ok": True, "written": True, "diff": diff, "settings": written}
+        try:
+            written = store.save(new, base=base)
+        except settings.StaleSettings as exc:
+            return {"ok": False, "error": f"nothing written: {exc}; preview again", "errors": [], "diff": diff}
+        return {"ok": True, "written": True, "diff": diff, "settings": written, "applies_to": applies_to}
+
+
+def review_check(expect: Any, store: settings.Store) -> Callable[[list, Optional[list]], Optional[dict]]:
+    """For the Desktop apply: write only the change set, profile list and target file the review showed (its
+    digest), so a review made for one profile is never applied to another."""
+    def check(items: list, applies_to: Optional[list]) -> Optional[dict]:
+        if isinstance(expect, str) and expect == store.digest(items, applies_to):
+            return None
+        return {"ok": False, "errors": [], "error": ("nothing written: the settings (or the profiles sharing them) "
+                                                     "changed since the review; review the change again")}
+    return check
 
 
 def _fmt(x: float) -> str:
@@ -197,13 +228,13 @@ class Tools:
 
 
     def _apply_approved(self, changes: Any, session_id: Any) -> dict:
-        def approved(items: list) -> Optional[dict]:
-            if self.store.approvals.consume(session_id, settings.items_digest(items)):
+        def approved(items: list, applies_to: Optional[list]) -> Optional[dict]:
+            if self.store.approvals.consume(session_id, self.store.digest(items, applies_to)):
                 return None
             return {"ok": False, "errors": [],
                     "error": ("nothing written: this exact change was not approved in this session, or the settings "
-                              "changed since the prompt. Call again with apply true so Hermes asks the user; do not "
-                              "alter the change in between.")}
+                              "(or the profiles sharing them) changed since the prompt. Call again with apply true "
+                              "so Hermes asks the user; do not alter the change in between.")}
         return apply_settings(self.store, changes, check=approved)
 
 

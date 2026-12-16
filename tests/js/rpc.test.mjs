@@ -28,7 +28,7 @@ test('method names are plugin.reduce-token-usage.<name> (rtu/rpc.py METHODS)', (
 test('preview then apply send the same {changes} with dotted keys', async () => {
   const changes = { 'rules.big_read.mode': 'enforce' }
   const call = spy({
-    [`${P}settings.preview`]: { ok: true, diff: ['rules.big_read.mode: "observe" -> "enforce"'], errors: [] },
+    [`${P}settings.preview`]: { ok: true, diff: ['rules.big_read.mode: "observe" -> "enforce"'], errors: [], digest: 'd1' },
     [`${P}settings.apply`]: { ok: true, written: true, diff: ['x'], settings: {} },
   })
   const pending = await t.previewChanges(changes, call)
@@ -36,8 +36,23 @@ test('preview then apply send the same {changes} with dotted keys', async () => 
   assert.deepEqual(call.calls[0], [`${P}settings.preview`, { changes }])
   assert.equal(pending.empty, false)
   const res = await t.applyPending(pending, call)
-  assert.deepEqual(call.calls[1], [`${P}settings.apply`, { changes }])
+  assert.deepEqual(call.calls[1], [`${P}settings.apply`, { changes, expect: 'd1' }])
   assert.equal(res.written, true)
+})
+
+test('apply sends back the digest of the preview it reviews', async () => {
+  const call = spy({ [`${P}settings.preview`]: { ok: true, diff: ['x: 1 -> 2'], errors: [], digest: 'abc' }, [`${P}settings.apply`]: { ok: true } })
+  const pending = await t.previewChanges({ x: 2 }, call)
+  assert.equal(pending.digest, 'abc')
+  await t.applyPending(pending, call)
+  assert.deepEqual(call.calls[1][1], { changes: { x: 2 }, expect: 'abc' })
+})
+
+test('a preview of the shared settings carries the profiles it applies to', async () => {
+  const call = spy({ [`${P}settings.preview`]: { ok: true, diff: ['rules.big_read.mode: "observe" -> "enforce"'], errors: [], applies_to: ['a', 'b'] } })
+  assert.deepEqual((await t.previewChanges({ 'rules.big_read.mode': 'enforce' }, call)).appliesTo, ['a', 'b'])
+  const own = spy({ [`${P}settings.preview`]: { ok: true, diff: ['x: 1 -> 2'], errors: [], applies_to: null } })
+  assert.equal((await t.previewChanges({ x: 2 }, own)).appliesTo, null)
 })
 
 test('a preview with errors shows them and cannot be applied', async () => {
@@ -84,11 +99,64 @@ test('rpc() goes through host.request and turns ok:false into an error', async (
   } finally { host.request = orig }
 })
 
+function withProfileAtom(name, fn) {
+  const orig = host.state
+  let value = name
+  host.state = { profile: { get: () => value, listen: () => () => {} } }
+  return Promise.resolve(fn(v => { value = v })).finally(() => { host.state = orig })
+}
+
+test('every RPC names the profile the page shows (the gateway routes it there)', () => withProfileAtom('alpha', async () => {
+  const orig = host.request
+  try {
+    host.request = spy({ [`${P}settings.get`]: { ok: true, profile: 'alpha' } })
+    await t.rpc('settings.get')
+    assert.deepEqual(host.request.calls[0], [`${P}settings.get`, { profile: 'alpha' }])
+  } finally { host.request = orig }
+  const call = spy({ [`${P}settings.preview`]: { ok: true, diff: ['x: 1 -> 2'], errors: [], digest: 'd', profile: 'alpha' },
+                     [`${P}settings.apply`]: { ok: true, written: true, profile: 'alpha' } })
+  const pending = await t.previewChanges({ x: 2 }, call)
+  assert.deepEqual(call.calls[0][1], { changes: { x: 2 }, profile: 'alpha' })
+  assert.equal(pending.profile, 'alpha')
+  await t.applyPending(pending, call)
+  assert.deepEqual(call.calls[1][1], { changes: { x: 2 }, expect: 'd', profile: 'alpha' })
+}))
+
+test('an answer from another profile is refused, and so is a review made for another profile', () => withProfileAtom('alpha', async setProfile => {
+  const orig = host.request
+  try {
+    host.request = spy({ [`${P}settings.get`]: { ok: true, profile: 'beta' } })
+    await assert.rejects(t.rpc('settings.get'), /profile alpha, but profile beta answered/)
+  } finally { host.request = orig }
+  const wrong = spy({ [`${P}settings.preview`]: { ok: true, diff: ['x: 1 -> 2'], errors: [], digest: 'd', profile: 'beta' } })
+  await assert.rejects(t.previewChanges({ x: 2 }, wrong), /answered/)
+  const call = spy({ [`${P}settings.preview`]: { ok: true, diff: ['x: 1 -> 2'], errors: [], digest: 'd', profile: 'alpha' },
+                     [`${P}settings.apply`]: { ok: true } })
+  const pending = await t.previewChanges({ x: 2 }, call)
+  setProfile('beta')  // the user focused another profile's chat while the review was open
+  await assert.rejects(t.applyPending(pending, call), /profile changed since this review/)
+  assert.equal(call.calls.length, 1, 'nothing sent')
+}))
+
+test('review rows come from structured items, so values with " -> " stay whole', () => {
+  const pending = { diff: ['rules.big_read.allow_globs: [] -> ["a -> b"]'],
+                    items: [{ key: 'rules.big_read.allow_globs', from: [], to: ['a -> b'] }] }
+  assert.deepEqual(t.reviewRows(pending).map(r => [r.key, r.from, r.to]), [['rules.big_read.allow_globs', '[]', '["a -> b"]']])
+  assert.deepEqual(t.reviewRows({ diff: ['rules.big_read.mode: "observe" -> "enforce"'] }).map(r => [r.from, r.to]), [['observe', 'enforce']])
+  assert.equal(t.diffValue('enforce'), 'enforce')
+  assert.equal(t.diffValue(null), 'null')
+  assert.equal(t.diffValue(['a\u202eb']), '["a\\u202eb"]')  // bidi override shown escaped, like the prompt
+  assert.equal(t.parseDiffLine('k: "x\u202e" -> "y"').from, 'x\\u202e')
+  const big = 'k: ' + ' ->\n'.repeat(40000)  // the old regex fallback was quadratic here
+  const t0 = Date.now(); t.parseDiffLine(big); assert.ok(Date.now() - t0 < 500)
+})
+
 test('errorText: disabled plugin / missing gateway explain how to enable it', () => {
   assert.match(t.errorText(new Error('Method not found (-32601)')), /hermes plugins enable reduce-token-usage/)
   assert.match(t.errorText(new Error('Hermes gateway unavailable')), /not reachable/)
   assert.match(t.errorText(Object.assign(new Error('plugin.reduce-token-usage.report'), { code: -32601 })), /not reachable/)
   assert.equal(t.errorText(new Error('boom')), 'boom')
+  assert.match(t.errorText(new Error('profile_mismatch')), /cannot reach that profile's backend/)
   assert.equal(t.errorText(null), 'Something went wrong')
 })
 

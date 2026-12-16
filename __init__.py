@@ -35,6 +35,6 @@ def register(ctx) -> None:
         logger.warning("reduce-token-usage: skill not registered: %s", exc)
     if callable(getattr(ctx, "register_rpc", None)):
         try:
-            rpc.register(ctx, _plugin.store, _plugin.events_dir)
+            rpc.register(ctx, _plugin.store, _plugin.events_dir, _plugin.profile)
         except Exception as exc:
             logger.warning("reduce-token-usage: RPC methods not registered: %s", exc)

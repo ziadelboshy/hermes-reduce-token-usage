@@ -1,4 +1,4 @@
-"""Report-time analytics over the event log (PLAN.md section 3 "Measurement"). Pure functions, no ctx.
+"""Report-time analytics over the event log. Pure functions, no ctx.
 
 Units are token-equivalents ("token-eq"): one uncached input token = 1.
 
@@ -37,8 +37,9 @@ Chat length (parent sessions only; subagents are never told to stop):
 Weekly projection = window saving * 7 / data_days, where data_days = days of live data in the window
 (from the first non-legacy row to now), floored at 7 and capped at the window. A young log then gives the same
 weekly figure for every window instead of shrinking as the window grows.
-Rule rows with an empty session_id are joined to a session through their tool_call_id (CONTRACT section 4).
-Rows with ``source == "cost-guard-v1"`` (migrated legacy rows) are reported under ``legacy`` only.
+Rule rows with an empty session_id are joined to a session through their tool_call_id.
+Rows whose ``source`` is :data:`LEGACY_SOURCE` (rows imported from an older log format) are reported under
+``legacy`` only.
 
 CLI (reproduces the report from the raw log):
     python -m rtu.analytics <events_dir> [--days N] [--now ISO] [--settings settings.json]
@@ -526,7 +527,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if a.settings:
         try:
             cfg, _ = _settings.normalize(json.loads(Path(a.settings).read_text(encoding="utf-8-sig")))
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             print(f"cannot read settings: {exc}", file=sys.stderr)
             return 2
     rows = list(_events.read_events(Path(a.events_dir)))

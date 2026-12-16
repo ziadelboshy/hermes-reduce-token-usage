@@ -8,6 +8,7 @@ const { _test: t } = await import('../../desktop/plugin.js')
 // Contract §2 defaults (rtu/settings.py DEFAULTS).
 const DEFAULTS = {
   version: 1,
+  scope: 'profile',
   rules: {
     big_output: { mode: 'observe', min_chars: 8000, max_line_chars: 300, head_lines: 15, tail_lines: 25, match_lines: 20 },
     big_read: { mode: 'observe', min_lines: 800, enforce_action: 'clamp', clamp_lines: 200, max_count_bytes: 20000000, allow_globs: [] },
@@ -79,6 +80,34 @@ test('reset to defaults: only differing leaves, version and unknown keys untouch
     'events.keep_files': 5,
   })
   assert.deepEqual(t.resetChanges(clone(DEFAULTS), DEFAULTS), {})
+})
+
+test('reset to defaults never touches scope (it changes on its own, from the Scope tile)', () => {
+  const s = clone(DEFAULTS)
+  s.scope = 'shared'
+  s.rules.chat_length.mode = 'off'
+  assert.deepEqual(t.resetChanges(s, DEFAULTS), { 'rules.chat_length.mode': 'observe' })
+  assert.ok(!t.FIELDS.some(f => f.key === 'scope'), 'scope is not a form field')
+})
+
+test('scope switch payload, labels and the Scope tile text', () => {
+  assert.deepEqual(t.SCOPES, ['profile', 'shared'])
+  assert.deepEqual(t.scopeChange('shared'), { scope: 'shared' })
+  assert.deepEqual(t.parseDiffLine('scope: "profile" -> "shared"'), { key: 'scope', label: 'Scope', from: 'profile', to: 'shared' })
+  assert.equal(t.profileList(['a']), '1 profile: a')
+  assert.equal(t.profileList(['a', 'b']), '2 profiles: a, b')
+  assert.equal(t.profileList(null), '')
+  assert.equal(t.profileList([]), '')
+  assert.equal(t.profileList(['every profile set to shared']), 'every profile set to shared')
+  assert.equal(t.scopeOf({ scope: 'shared' }), 'shared')
+  assert.equal(t.scopeOf({ scope: 'profile' }), 'profile')
+  assert.equal(t.scopeOf({ 'rules.big_read.mode': 'off' }), null)
+  assert.equal(t.scopeOf({ scope: 'bogus' }), null)
+  assert.equal(t.scopeOf(null), null)
+  assert.match(t.scopeText({ scope: 'profile', shared_by: [] }), /^These settings apply to this profile only\. Choose Shared/)
+  assert.match(t.scopeText({ scope: 'profile', shared_by: ['a', 'b'] }), /Shared settings are used by 2 profiles: a, b\./)
+  assert.match(t.scopeText({ scope: 'shared', applies_to: ['a', 'b'] }), /changes them for 2 profiles: a, b\./)
+  assert.match(t.scopeText({ scope: 'shared', applies_to: null }), /changes them for every profile set to shared\./)
 })
 
 test('mode switch payload is one dotted key', () => {

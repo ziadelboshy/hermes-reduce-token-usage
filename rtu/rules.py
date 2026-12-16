@@ -1,4 +1,4 @@
-"""Pure rule logic (CONTRACT.md section 3). No ctx, no I/O, no Hermes imports: unit-testable.
+"""Pure rule logic. No ctx, no I/O, no Hermes imports: unit-testable.
 
 - Rule ``big_output``: :func:`clean_output`, :func:`summarize` (fixed, deterministic summary; wave 1b
   mirrors it exactly).
@@ -24,7 +24,10 @@ FULL_OUTPUT_TAG = "# full-output"
 
 # ---------------------------------------------------------------- big output
 
-ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(\x07|\x1b\\)")
+# Linear on hostile input: the OSC body excludes ESC as well as BEL, so a run of unterminated ``ESC]``
+# sequences cannot make every start position scan to the end of the output (quadratic). The CSI classes
+# are disjoint and contain no ESC, so each start scans at most to the next ESC.
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 DEFAULT_MATCH_RE = re.compile(
     r"error|fail|fatal|exception|traceback|warning|denied|not found|panic|assert", re.IGNORECASE)
 FOCUS_TAG_RE = re.compile(r"#[ \t]*focus:", re.IGNORECASE)
@@ -296,7 +299,7 @@ def _json_value(result: str) -> tuple[bool, Any]:
         return False, None
     try:
         return True, json.loads(result)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return False, None
 
 

@@ -139,12 +139,12 @@ test('copy: plurals, range label only when the ends differ, no zero "not worth i
 test('legacy footer line: totals, window count, no "0 tokens removed"', () => {
   const report = { legacy: { rows: 1510, est_tokens_removed: 0 } }
   assert.equal(t.legacyLine(report, { legacy_rows: 1602 }),
-    '1,602 legacy rows from cost-guard (1,510 in this window), not counted in savings')
+    '1,602 legacy rows imported from an older log (1,510 in this window), not counted in savings')
   assert.equal(t.legacyLine({ legacy: { rows: 1, est_tokens_removed: 2500 } }, null),
-    '1 legacy row from cost-guard (1 in this window), not counted in savings · about 2.5k tokens removed (legacy estimate)')
+    '1 legacy row imported from an older log (1 in this window), not counted in savings · about 2.5k tokens removed (legacy estimate)')
   assert.equal(t.legacyLine({ legacy: { rows: 0 } }, { legacy_rows: 0 }), '')
   assert.equal(t.legacyLine({ legacy: { rows: 0 } }, { legacy_rows: 40 }),
-    '40 legacy rows from cost-guard (0 in this window), not counted in savings')
+    '40 legacy rows imported from an older log (0 in this window), not counted in savings')
 })
 
 test('rule badge, gauge shares, hero total and settings impact chip', () => {

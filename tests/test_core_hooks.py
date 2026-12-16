@@ -1,6 +1,8 @@
 """Hook glue: per-rule modes, applied/dedupe/followup rows, approval directive, malformed kwargs."""
 
 import json
+import os
+import time
 from pathlib import Path
 
 from conftest import ROOT, FakeCtx, PKG, hooks, rules, settings
@@ -202,14 +204,50 @@ def test_size_cap_treats_uncounted_file_as_big(env):
     assert _rule_rows(env, "big_read")[0]["orig_lines"] is None
 
 
-def test_clamp_needs_a_tool_call_id(env):
+def test_big_read_stays_out_on_remote_backends_and_network_drives(env, monkeypatch):
     env.big_file()
-    env.set_rules(big_read={"mode": "enforce"})
+    env.set_rules(big_read={"mode": "enforce", "enforce_action": "block"})
+    env.plugin._on_host = lambda: False  # terminal.backend docker/ssh/modal: the path is not a file here
+    assert env.cb["pre_tool_call"](**K.pre_tool_call("read_file", {"path": "big.txt"}, tool_call_id="r1")) is None
+    assert _rule_rows(env, "big_read") == []
+    env.plugin._on_host = None
+    monkeypatch.setattr(hooks, "_DRIVE_CACHE", {"Z": (time.monotonic(), True)})
+    if os.name == "nt":  # mapped drives exist only on Windows
+        assert hooks._is_network_path("Z:\\share\\big.txt") and hooks._is_network_path("z:/x")
+    assert not hooks._is_network_path("relative.txt")
+
+
+def test_execute_code_script_calls_are_left_alone(env):
+    # tools/code_execution_rpc.py: a script's tool calls carry session_id but no tool_call_id; their results go
+    # to the script, not the model, so no rule acts on them, no note rides on them and nothing is counted
+    env.big_file()
+    env.set_rules(big_read={"mode": "enforce"}, big_output={"mode": "enforce", "min_chars": 10})
     assert env.cb["pre_tool_call"](**K.pre_tool_call("read_file", {"path": "big.txt"}, tool_call_id="")) is None
     assert env.cb["pre_tool_call"](**K.pre_tool_call("terminal", {"command": "cat big.txt"}, tool_call_id="")) is None
-    assert _rule_rows(env, "big_read") == []
-    env.set_rules(big_read={"mode": "enforce", "enforce_action": "block"})  # a block needs no result
-    assert env.cb["pre_tool_call"](**K.pre_tool_call("read_file", {"path": "big.txt"}, tool_call_id=""))["action"] == "block"
+    env.set_rules(big_read={"mode": "enforce", "enforce_action": "block"})
+    assert env.cb["pre_tool_call"](**K.pre_tool_call("read_file", {"path": "big.txt"}, tool_call_id="")) is None
+    assert env.cb["transform_terminal_output"](command="make", output="x\n" * 500, tool_call_id="") is None
+    env.set_rules(chat_length={"mode": "enforce", "warn_messages": 2, "cutoff_messages": 50})
+    env.cb["post_api_request"](**K.post_api_request(session_id="sess-1", message_count=3))
+    script = env.cb["transform_tool_result"](**K.transform_tool_result("read_file", {"path": "a"}, '{"content": "x"}',
+                                                                        session_id="sess-1", tool_call_id=""))
+    assert script is None  # the pending note is not swallowed by the script's result
+    real = env.cb["transform_tool_result"](**K.transform_tool_result("read_file", {"path": "a"}, '{"content": "x"}',
+                                                                      session_id="sess-1", tool_call_id="t9"))
+    assert real and rules.level_marker("warn") in real
+    assert _rule_rows(env, "big_read") == [] and _rule_rows(env, "big_output") == []
+    assert [r for r in env.rows() if r.get("type") == "tool_result" and not r.get("tool_call_id")] == []
+    # a script reading the clamped file again is no follow-up (its read never entered the chat)
+    env.set_rules(big_read={"mode": "enforce"})
+    env.cb["pre_tool_call"](**K.pre_tool_call("read_file", {"path": "big.txt"}, tool_call_id="r7"))
+    env.cb["pre_tool_call"](**K.pre_tool_call("read_file", {"path": "big.txt", "offset": 200, "limit": 100},
+                                              tool_call_id=""))
+    assert env.rows("followup") == []
+    # deeply nested JSON in a tool result is just "not JSON", never an exception inside the hook
+    deep = "[" * 100_000 + "]" * 100_000
+    env.cb["transform_tool_result"](**K.transform_tool_result("read_file", {"path": "a"}, "{\"x\": " + deep + "}",
+                                                              session_id="sess-1", tool_call_id="t10"))
+    assert rules._json_value(deep) == (False, None)
 
 
 def test_clamp_note_never_lands_on_errors_or_short_results(env):
@@ -543,7 +581,7 @@ def test_settings_approval_records_digest_for_the_session(env):
     changes = {"rules.big_read.mode": "enforce"}
     env.cb["pre_tool_call"](**K.pre_tool_call("token_usage_settings", {"changes": json.dumps(changes), "apply": True},
                                               session_id="S1"))
-    dg = settings.items_digest([("rules.big_read.mode", "observe", "enforce")])  # the diff shown, not the request
+    dg = env.plugin.store.digest([("rules.big_read.mode", "observe", "enforce")], None)  # the diff shown
     assert not env.plugin.store.approvals.consume("S1", settings.change_digest(changes))
     assert not env.plugin.store.approvals.consume("S2", dg)
     assert env.plugin.store.approvals.consume("S1", dg)
@@ -559,7 +597,7 @@ def test_settings_approval_next_apply_call_discards_the_pending_one(env):
                                                   session_id="S1"))
     assert d is None
     assert not env.plugin.store.approvals.consume(
-        "S1", settings.items_digest([("rules.big_read.mode", "observe", "enforce")]))
+        "S1", env.plugin.store.digest([("rules.big_read.mode", "observe", "enforce")], None))
 
 
 def test_settings_approval_shows_list_items_in_full_ascii_escaped(env):
@@ -608,7 +646,7 @@ def test_settings_approval_too_long_is_blocked_not_truncated(env):
     d = env.cb["pre_tool_call"](**K.pre_tool_call("token_usage_settings", {"changes": changes, "apply": True},
                                                   session_id="S9"))
     assert d["action"] == "block" and "Split it into smaller calls" in d["message"]
-    assert not env.plugin.store.approvals.consume("S9", settings.items_digest(settings.change_items(cur, changes)[1]))
+    assert not env.plugin.store.approvals.consume("S9", env.plugin.store.digest(settings.change_items(cur, changes)[1], None))
 
 
 def test_settings_tool_approval_fails_closed_on_error(env, monkeypatch):

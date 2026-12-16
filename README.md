@@ -41,25 +41,57 @@ tools and skill work without it.
 - **Token usage** page (sidebar row, or the command palette's "Reduce Token Usage: token usage"):
   rules ranked by projected weekly net saving with a low–high range, advice per rule, top costly
   tools, commands, files and sessions, uncovered costs (for example `skill_view`), the chat-length
-  estimate, and the event-log size. Window 7, 14 or 30 days. The report covers the active profile.
+  estimate, and the event-log size. Window 7, 14 or 30 days. The report covers the profile the page
+  is used for (on Hermes 1.0.3+ the focused chat's profile); every page request names that profile.
 - **Settings → Plugins → Reduce Token Usage** (palette: "Reduce Token Usage: settings"): mode and
   thresholds per rule, and the weighting rates. Every change shows a diff before it is saved.
-  Settings are shared by all profiles.
+  Settings are **per profile** by default. The **Scope** tile lets a profile opt into the **shared**
+  settings instead, so profiles that run the same rules keep one copy (see [Settings scope](#settings-scope)).
+  The page shows which profile it is for; a review made for one profile is never applied to another (a
+  profile switch drops an open review, and the backend refuses a request that reached another profile).
 
 **By asking Hermes**
 
 - `token_usage_report` (read-only): the same report as the page, summary or full.
 - `token_usage_settings`: shows or changes settings in two steps. `apply: false` returns the diff;
   `apply: true` writes it, and only after Hermes' own approval prompt (the plugin asks Hermes for it
-  through `pre_tool_call`, so the model cannot skip it). The prompt lists every change in full (at most
-  4 keys and 300 characters; anything bigger is refused with "split the change"). The tool re-reads the
-  settings when it writes and refuses if the change differs in any way from the one shown (for example
-  because the settings changed while the prompt was open). Unattended runs (cron, single-query) follow
-  Hermes' own approval policy for those modes, which declines by default. Choosing "always" at the
-  prompt covers later settings changes too.
+  through `pre_tool_call`, so the model cannot write through this tool without it; like any file, the
+  settings files themselves can still be edited by the agent's file or terminal tools). The prompt lists
+  every change in full (at most 4 keys and 300 characters; anything bigger is refused with "split the
+  change"; a scope switch that changes more than 3 values is refused too: switch on the settings page,
+  which lists them all). The tool re-reads the settings when it writes and refuses if the change differs
+  in any way from the one shown (for example because the settings changed while the prompt was open, also
+  from another Hermes process). Unattended runs (cron, single-query) follow Hermes' own approval policy
+  for those modes, which declines by default. Choosing "always" (or "session") at the prompt covers later
+  changes to this profile's own settings only: a scope switch, or any write to the shared settings, gets a
+  prompt of its own every time unless it is exactly the same change for exactly the same profiles.
 - The bundled skill `reduce-token-usage:guide` tells the agent how to read the report and when to
   recommend enforce: only when a rule's weekly saving is still positive with the full follow-up
   penalty.
+
+### Settings scope
+
+- **Per profile (default).** Each profile reads `<profile home>/plugin-data/reduce-token-usage/settings.json`.
+  A change in one profile never changes what models see in another.
+- **Shared (opt-in, per profile).** Set `scope` to `shared` in a profile (Scope tile, or
+  `token_usage_settings` with `{"scope": "shared"}`; it needs the same approval as any other change).
+  That profile then uses `<Hermes root>/plugin-data/reduce-token-usage/shared-settings.json`. The
+  `scope` key lives only in the profile's own file, so no profile can switch another one over.
+- The first profile to share seeds the shared file with its own values. A profile that joins later
+  takes the shared values; the review and the approval prompt list every value that changes for it.
+- Every save to the shared settings names the profiles it reaches: the review panel shows them, and the
+  approval prompt reads, for example, `(shared settings, applies to 3 profiles: a, b, c)`. If another
+  profile joins between the prompt and the write, the tool writes nothing and returns an error; the agent
+  has to call it again, which shows a new prompt. The settings page works the same way: Apply writes only
+  if the change and the profile list still match its review. If the profiles cannot be listed, the agent
+  tool refuses to write the shared settings; use the settings page.
+- A profile joining while another profile already shares (but the shared file is missing) takes the
+  defaults those profiles run on; it never seeds the file over them.
+- `scope` changes on its own, never together with other keys. Switching back to per profile restores
+  that profile's own values; the shared file and the other profiles are left as they are.
+- Upgrading from 0.1.0: the old settings file is the default profile's file, so the default profile
+  keeps its settings. Other profiles start from the defaults (every rule in observe) until you change
+  them or set them to shared.
 
 **Escape hatches in a command**
 
@@ -90,11 +122,12 @@ metadata, not bills.
 The report reproduces from the raw log with no Hermes running:
 
 ```bash
-python -m rtu.analytics <events dir> --days 14 --settings <Hermes root>/plugin-data/reduce-token-usage/settings.json
+python -m rtu.analytics <events dir> --days 14 --settings <profile home>/plugin-data/reduce-token-usage/settings.json
 ```
 
 (run from the plugin folder; the events dir is `<profile home>/plugin-data/reduce-token-usage/events`;
-without `--settings` the default rates are used).
+without `--settings` the default rates are used). `--settings` reads the one file you name and does not
+follow `scope`: for a profile set to shared, pass `<Hermes root>/plugin-data/reduce-token-usage/shared-settings.json`.
 
 ## Disclosure
 
@@ -109,19 +142,30 @@ background processes. No telemetry.
   already added), compaction events.
 - For big_read only: the size of the file a whole-file read targets on the local filesystem, and its
   line count (the file is read once to count lines, only under 20 MB, and counting stops after about
-  one second). Network paths (`\\server\...`, `//...`), PDFs, images and binary files are skipped.
-- Its own settings file and event log.
+  one second). Network paths (`\\server\...`, `//...`, mapped network drives on Windows), PDFs, images and
+  binary files are skipped, and so is everything when the terminal backend is not `local` (docker, ssh,
+  modal, ...: the path names a file in that environment, not on this machine).
+- Its own settings file, and its own event log. Only a profile set to shared (or a preview of switching
+  to shared) also reads the shared settings file and, to name the profiles that share (on the settings
+  page, in that preview and in an approval prompt), this plugin's settings file in each profile under
+  `<Hermes root>/profiles/` (only the `scope` value is used). It writes no other profile's files.
+- This profile's Hermes config (`terminal.backend`, through Hermes' own config loader).
 
 **What it writes**
 
-- `<Hermes root>/plugin-data/reduce-token-usage/settings.json`: rule modes, thresholds, rates.
-  Shared by every profile. If that file is not valid JSON, it is reported on the settings page and
-  copied to `settings.json.broken-<time>` before anything overwrites it.
+- `<profile home>/plugin-data/reduce-token-usage/settings.json`: this profile's rule modes,
+  thresholds, rates, and its `scope`. For the default profile the profile home is the Hermes root.
+- `<Hermes root>/plugin-data/reduce-token-usage/shared-settings.json`: only once a profile sets `scope`
+  to `shared`; read by every profile that did. If either file is not valid JSON, it is reported on the
+  settings page and copied to `<name>.broken-<time>` (next to it, never overwriting an earlier copy)
+  before anything overwrites it.
 - `<profile home>/plugin-data/reduce-token-usage/events/events.jsonl` (rotated at 5 MB; the active file
   plus 5 rotated files, up to about 30 MB): **metadata only** — event type, timestamps, session and
   tool-call ids, profile name, model/provider, token counts, sizes (chars, lines), tool name, rule,
   mode, action, the first word of a command big_output flagged, and the absolute path of a file
   big_read flagged. Never output text, file contents, prompts or full commands.
+- Tool calls an `execute_code` script makes (no tool-call id) are left alone: no rule acts on them, no
+  note rides on them, and they are not logged, because their results go to the script, not the model.
 - `<profile home>/cache/scratch/reduce-token-usage/<id>.txt`: in **enforce** mode only, the full
   output of each summarised command, ANSI-stripped and passed through Hermes' redaction with
   `force=True` (secrets are masked even if you turned redaction off). If Hermes kept its own copy of
@@ -173,6 +217,9 @@ background processes. No telemetry.
   change this plugin computed, but you may not have seen it listed.
 - Two settings changes in one parallel tool batch: only the last one prompted can be written; the
   other is refused and the agent calls again.
+- big_read decides "local or not" from `terminal.backend` in the profile's config; a backend chosen
+  another way (for example only through the `TERMINAL_ENV` variable, or a per-task device binding) is not
+  seen, and big_read may then measure a host file of the same path (observe) or clamp the call (enforce).
 - Backend changes load when Hermes/the gateway restarts; the Desktop half with a plugin rescan or an
   app restart.
 

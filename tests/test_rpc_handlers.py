@@ -38,9 +38,9 @@ def test_settings_get_preview_apply(tmp_path):
     p = h["settings.preview"]({"changes": {"rules.chat_length.mode": "enforce"}}, session_id=None)
     assert p["ok"] and p["diff"] and p["new_settings"]["rules"]["chat_length"]["mode"] == "enforce"
     assert not store.path.exists()
-    a = h["settings.apply"]({"changes": {"rules.chat_length.mode": "enforce"}}, session_id=None)
+    a = h["settings.apply"]({"changes": {"rules.chat_length.mode": "enforce"}, "expect": p["digest"]}, session_id=None)
     assert a["ok"] and a["written"] is True and store.get()["rules"]["chat_length"]["mode"] == "enforce"
-    again = h["settings.apply"]({"changes": {"rules.chat_length.mode": "enforce"}}, session_id=None)
+    again = h["settings.apply"]({"changes": {"rules.chat_length.mode": "enforce"}, "expect": p["digest"]}, session_id=None)
     assert again["ok"] and again["written"] is False
 
 
@@ -50,9 +50,14 @@ def test_error_path_returns_ok_false(tmp_path):
     for name in ("settings.preview", "settings.apply"):
         out = h[name]({}, session_id=None)
         assert out["ok"] is False and "changes" in out["error"]
-    bad = h["settings.apply"]({"changes": {"rules.big_read.colour": "red"}}, session_id=None)
+    bad = h["settings.apply"]({"changes": {"rules.big_read.colour": "red"}, "expect": "x"}, session_id=None)
     assert bad["ok"] is False and bad["errors"] and not store.path.exists()
     assert h["settings.preview"]("junk", session_id=None)["ok"] is False
+    # the Desktop apply must carry the preview's digest; a wrong one writes nothing
+    no_expect = h["settings.apply"]({"changes": {"rules.big_read.mode": "enforce"}}, session_id=None)
+    assert no_expect["ok"] is False and "preview first" in no_expect["error"] and not store.path.exists()
+    wrong = h["settings.apply"]({"changes": {"rules.big_read.mode": "enforce"}, "expect": "0" * 64}, session_id=None)
+    assert wrong["ok"] is False and "since the review" in wrong["error"] and not store.path.exists()
 
 
 def test_events_summary(tmp_path):
